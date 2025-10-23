@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+
+export FLANKERODIM_CENTERONLY_MAIN=0.95
+export FLANKERODIM_CENTERONLY_SIDES=0.05
+
+export FLANKERODIM_FLANKERONLY_MAIN=0.05
+export FLANKERODIM_FLANKERONLY_SIDES=0.95
+
+
+export FLANKERODIM_NORMAL_MAIN=0.85
+export FLANKERODIM_NORMAL_SIDES=0.85
+export FLANKERDIM_X11_CENTRALANDSIDES='CENTRAL=HDMI-0 SIDES=DP-3,DP-5'
+
+
+flankerodim() {
+  local main_brightness=1.0
+  local side_brightness=0.3
+  local verbose=0
+  local central=""
+  local sides=()
+  local preset=""
+  local autocenter=0
+
+  # Preset level defaults
+  local centeronly_main=1.0
+  local centeronly_sides=0.3
+  local flankeronly_main=0.3
+  local flankeronly_sides=1.0
+  local normal_main=0.83
+  local normal_sides=0.83
+
+  # Abort if on Wayland
+  if [[ "$XDG_SESSION_TYPE" == "wayland" ]]; then
+    echo "❌ Error: flankerodim only works under X11 (Wayland detected)."
+    echo "Please start an X11 session to use this script."
+    return 1
+  fi
+
+  # Helper: clamp brightness 0.0–1.0
+  clamp_brightness() {
+    local v="$1"
+    if (( $(echo "$v < 0" | bc -l) )); then echo "0.0"
+    elif (( $(echo "$v > 1" | bc -l) )); then echo "1.0"
+    else echo "$v"; fi
+  }
+
+  # Load envvars for preset levels
+  [[ -n "$FLANKERODIM_CENTERONLY_MAIN" ]] && centeronly_main="$FLANKERODIM_CENTERONLY_MAIN"
+  [[ -n "$FLANKERODIM_CENTERONLY_SIDES" ]] && centeronly_sides="$FLANKERODIM_CENTERONLY_SIDES"
+  [[ -n "$FLANKERODIM_FLANKERONLY_MAIN" ]] && flankeronly_main="$FLANKERODIM_FLANKERONLY_MAIN"
+  [[ -n "$FLANKERODIM_FLANKERONLY_SIDES" ]] && flankeronly_sides="$FLANKERODIM_FLANKERONLY_SIDES"
+  [[ -n "$FLANKERODIM_NORMAL_MAIN" ]] && normal_main="$FLANKERODIM_NORMAL_MAIN"
+  [[ -n "$FLANKERODIM_NORMAL_SIDES" ]] && normal_sides="$FLANKERODIM_NORMAL_SIDES"
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --main|-m) main_brightness="$2"; shift 2 ;;
+      --sides|-s) side_brightness="$2"; shift 2 ;;
+      --central|-c) central="$2"; shift 2 ;;
+      --flanks|-f) IFS=',' read -r -a sides <<< "$2"; shift 2 ;;
+      --preset|-p) preset="$2"; shift 2 ;;
+      --autocenter|-a) autocenter=1; shift ;;
+      --verbose|-v) verbose=1; shift ;;
+      # Preset override switches
+      --centeronly-main) centeronly_main="$2"; shift 2 ;;
+      --centeronly-sides) centeronly_sides="$2"; shift 2 ;;
+      --flankeronly-main) flankeronly_main="$2"; shift 2 ;;
+      --flankeronly-sides) flankeronly_sides="$2"; shift 2 ;;
+      --normal-main) normal_main="$2"; shift 2 ;;
+      --normal-sides) normal_sides="$2"; shift 2 ;;
+      --help|-h)
+        cat <<EOF
+Usage: flankerodim [--preset <name>] [--main <val>] [--sides <val>] [--central <name>] [--flanks <names>] [--autocenter] [--verbose]
+Presets:
+  normal       - all monitors (default 0.83)
+  centeronly   - center bright (default 1.0), sides dim (default 0.3)
+  flankeronly  - sides bright (default 1.0), center dim (default 0.3)
+
+Preset overrides (CLI or envvar):
+  --centeronly-main <val>       FLANKERODIM_CENTERONLY_MAIN
+  --centeronly-sides <val>      FLANKERODIM_CENTERONLY_SIDES
+  --flankeronly-main <val>      FLANKERODIM_FLANKERONLY_MAIN
+  --flankeronly-sides <val>     FLANKERODIM_FLANKERONLY_SIDES
+  --normal-main <val>           FLANKERODIM_NORMAL_MAIN
+  --normal-sides <val>          FLANKERODIM_NORMAL_SIDES
+
+Layout overrides:
+  --central <name>              Central monitor
+  --flanks <m1,m2,...>          Side monitors
+  --autocenter                  Detect central by geometry
+  --verbose                     Print detailed info
+
+Environment:
+  FLANKERDIM_X11_CENTRALANDSIDES='CENTRAL=DP-3 SIDES=HDMI-0,DP-5'
+EOF
+        return 0 ;;
+      *) echo "Unknown argument: $1" >&2; return 1 ;;
+    esac
+  done
+
+  # Load monitor layout envvar
+  if [[ -n "$FLANKERDIM_X11_CENTRALANDSIDES" ]]; then
+    eval "$FLANKERDIM_X11_CENTRALANDSIDES"
+    [[ -z "$central" && -n "$CENTRAL" ]] && central="$CENTRAL"
+    if [[ ${#sides[@]} -eq 0 && -n "$SIDES" ]]; then
+      IFS=',' read -r -a sides <<< "$SIDES"
+    fi
+  fi
+
+  # Detect monitors
+  local outputs=($(xrandr --listmonitors | awk 'NR>1 {print $4}'))
+  [[ ${#outputs[@]} -eq 0 ]] && { echo "❌ No monitors detected."; return 1; }
+
+  # Autocenter (median geometry)
+  if [[ $autocenter -eq 1 ]]; then
+    local info=($(xrandr --query | grep -oP '\bconnected\b.*\b[0-9]+x[0-9]+\+[0-9]+\+[0-9]+' | sed 's/ connected /:/'))
+    declare -A positions
+    for line in "${info[@]}"; do
+      local name=$(echo "$line" | cut -d: -f1)
+      local xpos=$(echo "$line" | grep -oP '\+[0-9]+\+' | head -1 | tr -d '+')
+      positions["$name"]="$xpos"
+    done
+    local sorted=($(for x in "${positions[@]}"; do echo "$x"; done | sort -n))
+    local count=${#sorted[@]}
+    local median_index=$((count / 2))
+    local median="${sorted[$median_index]}"
+    for name in "${!positions[@]}"; do
+      if [[ "${positions[$name]}" == "$median" ]]; then
+        central="$name"
+        break
+      fi
+    done
+    [[ $verbose -eq 1 ]] && echo "Autocenter chose: $central (median X=$median)"
+  fi
+
+  # Default central fallback
+  if [[ -z "$central" ]]; then
+    central=$(xrandr --query | awk '/ primary/{print $1}')
+    [[ -z "$central" ]] && central="${outputs[0]}"
+  fi
+
+  # Default sides
+  if [[ ${#sides[@]} -eq 0 ]]; then
+    for o in "${outputs[@]}"; do
+      [[ "$o" != "$central" ]] && sides+=("$o")
+    done
+  fi
+
+  # Apply preset brightness levels
+  case "$preset" in
+    normal)
+      main_brightness="$normal_main"
+      side_brightness="$normal_sides"
+      ;;
+    centeronly)
+      main_brightness="$centeronly_main"
+      side_brightness="$centeronly_sides"
+      ;;
+    flankeronly)
+      main_brightness="$flankeronly_main"
+      side_brightness="$flankeronly_sides"
+      ;;
+    "") ;; # manual mode
+    *) echo "⚠️ Unknown preset: $preset" ;;
+  esac
+
+  # Clamp values
+  main_brightness=$(clamp_brightness "$main_brightness")
+  side_brightness=$(clamp_brightness "$side_brightness")
+
+  # Verbose
+  if [[ $verbose -eq 1 ]]; then
+    echo "Detected monitors: ${outputs[*]}"
+    echo "Central: $central → $main_brightness"
+    echo "Sides: ${sides[*]} → $side_brightness"
+    echo "Preset: ${preset:-manual}"
+  fi
+
+  # Apply brightness
+  xrandr --output "$central" --brightness "$main_brightness"
+  for flank in "${sides[@]}"; do
+    xrandr --output "$flank" --brightness "$side_brightness"
+  done
+}
+
